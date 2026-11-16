@@ -3246,6 +3246,33 @@ static void smblib_thermal_setting_work(struct work_struct *work)
 		schedule_delayed_work(&chg->thermal_setting_work, 3 * HZ);
 }
 
+#define THERMAL_LEVEL_MIN_DWELL_MS	5000
+
+int smblib_set_prop_system_temp_level(struct smb_charger *chg,
+				const union power_supply_propval *val);
+
+/*
+ * Applies the level that was latched while the dwell gate was closed.
+ * Without this a request arriving inside the dwell window (e.g. 10 then 5
+ * within 5 s) would simply be dropped and the charger would stay at 10.
+ */
+static void smblib_thermal_level_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+						thermal_level_work.work);
+	union power_supply_propval val = {0,};
+
+	if (!chg->pending_level_valid)
+		return;
+
+	val.intval = chg->pending_temp_level;
+	chg->pending_level_valid = false;
+
+	smblib_dbg(chg, PR_OEM, "applying latched thermal level %d\n",
+			val.intval);
+	smblib_set_prop_system_temp_level(chg, &val);
+}
+
 int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 				const union power_supply_propval *val)
 {
@@ -3272,6 +3299,31 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 			val->intval, batt_temp.intval, chg->thermal_levels,
 			chg->system_temp_level, chg->real_charger_type);
 
+	/*
+	 * Hysteresis / minimum dwell.
+	 *
+	 * mi_thermald flips this level between e.g. 5 and 10, and between 12
+	 * and 14, every few seconds while the battery temperature sits
+	 * unchanged around 31-34 C.  Each flip re-votes ICL and FCC, so the
+	 * delivered power sawtooths.
+	 *
+	 * Ignore a change that arrives inside the dwell window while the
+	 * battery is not actually hot.  A real over-temperature event
+	 * (>= 40 C) is always honoured immediately.
+	 */
+	if (val->intval != chg->system_temp_level && chg->thermal_level_ts &&
+	    time_before(jiffies, chg->thermal_level_ts +
+				msecs_to_jiffies(THERMAL_LEVEL_MIN_DWELL_MS)) &&
+	    batt_temp.intval < 400) {
+		smblib_dbg(chg, PR_OEM, "level %d -> %d latched (dwell)\n",
+				chg->system_temp_level, val->intval);
+		chg->pending_temp_level = val->intval;
+		chg->pending_level_valid = true;
+		schedule_delayed_work(&chg->thermal_level_work,
+				msecs_to_jiffies(THERMAL_LEVEL_MIN_DWELL_MS));
+		return 0;
+	}
+	chg->thermal_level_ts = jiffies;
 	chg->system_temp_level = val->intval;
 
 	if (!chg->use_bq_pump) {
@@ -9983,6 +10035,7 @@ int smblib_init(struct smb_charger *chg)
 	INIT_WORK(&chg->dcin_aicl_work, dcin_aicl_work);
 	INIT_DELAYED_WORK(&chg->clear_hdc_work, clear_hdc_work);
 	INIT_DELAYED_WORK(&chg->icl_change_work, smblib_icl_change_work);
+	INIT_DELAYED_WORK(&chg->thermal_level_work, smblib_thermal_level_work);
 	INIT_DELAYED_WORK(&chg->pl_enable_work, smblib_pl_enable_work);
 	INIT_DELAYED_WORK(&chg->uusb_otg_work, smblib_uusb_otg_work);
 	INIT_DELAYED_WORK(&chg->bb_removal_work, smblib_bb_removal_work);

@@ -214,6 +214,8 @@ struct smb1390 {
 	int			cp_ilim;
 	int			die_temp;
 	int			min_ilim_ua;
+	unsigned long		ilim_ts;	/* rate limit for ICL_VOTER */
+	int			ilim_last;
 	bool			suspended;
 	bool			disabled;
 	u32			debug_mask;
@@ -674,7 +676,7 @@ unlock:
 
 	if (rc >= 0)
 		val->intval = smb1390_get_isns(temp);
-	pr_err("smb1390 isns value, isns = %d\n", val->intval);
+	smb1390_dbg(chip, PR_MISC, "isns value, isns = %d\n", val->intval);
 
 	return rc;
 }
@@ -889,6 +891,17 @@ static int smb1390_disable_vote_cb(struct votable *votable, void *data,
 	if (chip->cp_master_psy && (disable != chip->disabled))
 		power_supply_changed(chip->cp_master_psy);
 
+	/*
+	 * Reset the CP ILIM rate limiter on every disable -> enable edge.
+	 * A re-plug inside the rate-limit window would otherwise skip the
+	 * first vote when the new AICL result is close to the old one, which
+	 * is exactly what a usb_present 1->0->1 bounce produces.
+	 */
+	if (disable) {
+		chip->ilim_ts = 0;
+		chip->ilim_last = 0;
+	}
+
 	chip->disabled = disable;
 	return rc;
 }
@@ -1082,10 +1095,23 @@ static void smb1390_configure_ilim(struct smb1390 *chip, int mode)
 
 		rc = power_supply_get_property(chip->usb_psy,
 				POWER_SUPPLY_PROP_INPUT_CURRENT_SETTLED, &pval);
-		pr_err("pval.val: %d\n", pval.intval);
+		pr_debug("pval.val: %d\n", pval.intval);
 		if (rc < 0) {
 			pr_err("Couldn't get usb aicl rc=%d\n", rc);
 		} else {
+			/*
+			 * The AICL result re-settles in bursts, which makes the
+			 * CP ILIM jump between e.g. 1.5 / 1.8 / 2.1 A hundreds
+			 * of times per session.  Re-vote only when the change
+			 * is significant, or after the rate-limit window.
+			 */
+			if (chip->ilim_ts &&
+			    time_before(jiffies, chip->ilim_ts +
+					msecs_to_jiffies(2000)) &&
+			    abs(pval.intval - chip->ilim_last) < 300000)
+				return;
+			chip->ilim_ts = jiffies;
+			chip->ilim_last = pval.intval;
 			vote(chip->ilim_votable, ICL_VOTER, true, pval.intval);
 			/*
 			 * Rerun FCC votable to ensure offset for ILIM
