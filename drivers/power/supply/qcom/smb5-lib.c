@@ -3246,6 +3246,33 @@ static void smblib_thermal_setting_work(struct work_struct *work)
 		schedule_delayed_work(&chg->thermal_setting_work, 3 * HZ);
 }
 
+#define THERMAL_LEVEL_MIN_DWELL_MS	5000
+
+int smblib_set_prop_system_temp_level(struct smb_charger *chg,
+				const union power_supply_propval *val);
+
+/*
+ * Applies the level that was latched while the dwell gate was closed.
+ * Without this a request arriving inside the dwell window (e.g. 10 then 5
+ * within 5 s) would simply be dropped and the charger would stay at 10.
+ */
+static void smblib_thermal_level_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+						thermal_level_work.work);
+	union power_supply_propval val = {0,};
+
+	if (!chg->pending_level_valid)
+		return;
+
+	val.intval = chg->pending_temp_level;
+	chg->pending_level_valid = false;
+
+	smblib_dbg(chg, PR_OEM, "applying latched thermal level %d\n",
+			val.intval);
+	smblib_set_prop_system_temp_level(chg, &val);
+}
+
 int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 				const union power_supply_propval *val)
 {
@@ -3272,6 +3299,31 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 			val->intval, batt_temp.intval, chg->thermal_levels,
 			chg->system_temp_level, chg->real_charger_type);
 
+	/*
+	 * Hysteresis / minimum dwell.
+	 *
+	 * mi_thermald flips this level between e.g. 5 and 10, and between 12
+	 * and 14, every few seconds while the battery temperature sits
+	 * unchanged around 31-34 C.  Each flip re-votes ICL and FCC, so the
+	 * delivered power sawtooths.
+	 *
+	 * Ignore a change that arrives inside the dwell window while the
+	 * battery is not actually hot.  A real over-temperature event
+	 * (>= 40 C) is always honoured immediately.
+	 */
+	if (val->intval != chg->system_temp_level && chg->thermal_level_ts &&
+	    time_before(jiffies, chg->thermal_level_ts +
+				msecs_to_jiffies(THERMAL_LEVEL_MIN_DWELL_MS)) &&
+	    batt_temp.intval < 400) {
+		smblib_dbg(chg, PR_OEM, "level %d -> %d latched (dwell)\n",
+				chg->system_temp_level, val->intval);
+		chg->pending_temp_level = val->intval;
+		chg->pending_level_valid = true;
+		schedule_delayed_work(&chg->thermal_level_work,
+				msecs_to_jiffies(THERMAL_LEVEL_MIN_DWELL_MS));
+		return 0;
+	}
+	chg->thermal_level_ts = jiffies;
 	chg->system_temp_level = val->intval;
 
 	if (!chg->use_bq_pump) {
@@ -7180,6 +7232,14 @@ static void smblib_raise_qc3_vbus_work(struct work_struct *work)
 		else
 			vol_qc_ab_thr = VOL_THR_FOR_QC_CLASS_AB;
 
+		/*
+		 * A 9 V-class adapter tops out below the 12.4 V class A/B
+		 * threshold, so treat the 9 V band as class B (27 W) instead of
+		 * dropping it to the 5 V class A path.
+		 */
+		if (vol_qc_ab_thr > VOL_THR_FOR_QC_CLASS_B_MIN)
+			vol_qc_ab_thr = VOL_THR_FOR_QC_CLASS_B_MIN;
+
 		if (vbus_now <= vol_qc_ab_thr
 				|| chg->batt_profile_fcc_ua <= QC_CLASS_A_CURRENT_UA) {
 			pr_info("qc_class_a charger is detected, batt_profile_fcc=%d\n", chg->batt_profile_fcc_ua);
@@ -9975,6 +10035,7 @@ int smblib_init(struct smb_charger *chg)
 	INIT_WORK(&chg->dcin_aicl_work, dcin_aicl_work);
 	INIT_DELAYED_WORK(&chg->clear_hdc_work, clear_hdc_work);
 	INIT_DELAYED_WORK(&chg->icl_change_work, smblib_icl_change_work);
+	INIT_DELAYED_WORK(&chg->thermal_level_work, smblib_thermal_level_work);
 	INIT_DELAYED_WORK(&chg->pl_enable_work, smblib_pl_enable_work);
 	INIT_DELAYED_WORK(&chg->uusb_otg_work, smblib_uusb_otg_work);
 	INIT_DELAYED_WORK(&chg->bb_removal_work, smblib_bb_removal_work);

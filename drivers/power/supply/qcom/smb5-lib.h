@@ -680,7 +680,6 @@ struct smb_charger {
 	bool			system_suspend_supported;
 	int			boost_threshold_ua;
 	int			system_temp_level;
-	int			batt_limited_level;
 	int			thermal_levels;
 	int			pps_thermal_level;
 #ifdef CONFIG_THERMAL
@@ -884,6 +883,10 @@ struct smb_charger {
 	struct delayed_work	chg_mode_hb_work;
 	unsigned long		chg_mode_hb_last;
 	bool			chg_mode_hb_armed;
+	unsigned long		thermal_level_ts;	/* dwell gate for system_temp_level */
+	struct delayed_work	thermal_level_work;	/* applies the latched level */
+	int			pending_temp_level;
+	bool			pending_level_valid;
 
 	/* QC3P5 related */
 	bool			qc3p5_supported;
