@@ -3323,15 +3323,12 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 				msecs_to_jiffies(THERMAL_LEVEL_MIN_DWELL_MS));
 		return 0;
 	}
-	/*
-	 * Who is asking for this level?  The device shows the level flipping
-	 * 5 <-> 10 within seconds, which suggests two writers.  Rate-limited
-	 * so it stays readable in a live log.
-	 */
-	pr_info_ratelimited("chg level: %s[%d] %d -> %d (batt %d, type %d)\n",
-			current->comm, task_pid_nr(current),
-			chg->system_temp_level, val->intval,
-			batt_temp.intval, chg->real_charger_type);
+	/* Log only real transitions; the controller re-asserts 0 -> 0. */
+	if (val->intval != chg->system_temp_level)
+		pr_info("chg level: %s[%d] %d -> %d (batt %d, type %d)\n",
+				current->comm, task_pid_nr(current),
+				chg->system_temp_level, val->intval,
+				batt_temp.intval, chg->real_charger_type);
 
 	chg->thermal_level_ts = jiffies;
 	chg->system_temp_level = val->intval;
